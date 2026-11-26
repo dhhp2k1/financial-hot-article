@@ -1,0 +1,35 @@
+Humanizer-zh 上游来源与许可
+
+`references/polish-and-gate.md`（去AI味、保真优先与交付门禁）中的编辑约束与检查点，改编自以下项目，并按财经公众号场景做了删减、合并和改写，示例已全部替换为财经语境：
+
+- Humanizer-zh（https://github.com/op7418/Humanizer-zh），2026-09-23 修订版，commit f4518a8。MIT License，Copyright (c) 2026 歸藏
+- Humanizer-zh 注明的上游来源：
+  - blader/humanizer v3.0.0（https://github.com/blader/humanizer），MIT License，Copyright (c) 2025 Siqi Chen
+  - hardikpandya/stop-slop（https://github.com/hardikpandya/stop-slop），MIT License，Copyright (c) 2025 Hardik Pandya
+  - Wikipedia: Signs of AI writing（https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing），观察来源，未复制其文本
+
+Humanizer-zh 许可全文：
+
+MIT License
+
+Copyright (c) 2026 歸藏
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+本 Skill 的其余部分、`scripts/` 与 `references/` 为用户自有内容，不受上述许可约束。
