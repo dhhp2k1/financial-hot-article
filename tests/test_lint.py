@@ -225,6 +225,43 @@ A股三大指数今日回调，沪指跌1.24%，收报3618.69点。
         msgs_good = [i["msg"] for i in res_good["issues"]]
         self.assertFalse(any("盘面" in m or "堆砌" in m for m in msgs_good), msgs_good)
 
+    def test_lint_catches_search_tone_and_broker_list_bloat(self):
+        bad = """药明康德回调与外部扰动
+
+01
+CXO放量回调
+
+药明康德今日收跌超4%，金斯瑞生物科技跌约8%。截至发稿未检索到药明康德、金斯瑞生物科技等CXO头部公司今日发布的突发利空公告。
+
+近7天多家机构行业研报对行业周期总体偏多：招银国际12月7日认为创新药BD总额达1806亿美元；大公国际预计2027年CRO行业步入复苏；华安证券统计8家订单增超30%；粤开证券与西南证券均提示监管风险。
+
+风险提示：市场有风险。
+数据来源：新浪、招银国际、大公国际、华安证券、粤开证券、西南证券。
+"""
+        res_bad = run_lint_text(bad)
+        msgs_bad = [i["msg"] for i in res_bad["issues"]]
+        self.assertGreaterEqual(res_bad["errors"], 1)
+        self.assertTrue(any("AI搜索工具腔" in m for m in msgs_bad), msgs_bad)
+        self.assertTrue(any("内部核查腔" in m for m in msgs_bad), msgs_bad)
+        self.assertTrue(any("单段堆砌5家机构观点" in m for m in msgs_bad), msgs_bad)
+
+        good = """药明康德回调与监管窗口临近
+
+01
+CXO高位回调
+
+药明康德今日收跌超4%，金斯瑞生物科技同步走弱。截至发稿，两家公司尚未发布突发利空或订单取消公告，回调主要对应年内大涨逾76%后的获利消化与12月18日《生物安全法案》清单窗口临近。
+
+行业节奏上，招银国际12月7日认为至11月23日中国创新药BD总额已达1806亿美元，全球CXO上行周期仍处中场；但粤开证券12月8日也提醒，海外地缘与监管政策变化仍是估值核心扰动变量。
+
+风险提示：市场有风险。
+数据来源：新浪、招银国际、粤开证券。
+"""
+        res_good = run_lint_text(good)
+        msgs_good = [i["msg"] for i in res_good["issues"]]
+        self.assertEqual(res_good["errors"], 0, res_good["issues"])
+        self.assertFalse(any("AI搜索工具腔" in m or "堆砌" in m or "内部核查腔" in m for m in msgs_good), msgs_good)
+
 
 if __name__ == "__main__":
     unittest.main()

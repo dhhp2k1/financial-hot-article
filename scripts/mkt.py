@@ -1961,7 +1961,17 @@ AI_CAP_PATTERNS = [
 EM_SUFFIX_RE = re.compile(r"[一-龥A-Za-z]{2,10}[ⅠⅡⅢⅣ]+")
 SEC_NUM_RE = re.compile(r"^\s*(?:#+\s*)?(0\d)(?:\s+.*)?$")
 DUP_CHAR_RE = re.compile(r"将在在|的是是|已经经|在在\d{4}年")
-META_AUDIT_RE = re.compile(r"单源行情|单源报价|双源核对|英文一手原文|以ETF代替指数|必须严格区分|引述时应以")
+META_AUDIT_RE = re.compile(
+    r"单源行情|单源报价|双源核对|英文一手原文|以ETF代替指数|必须严格区分|引述时应以|"
+    r"近7天.{0,6}(?:机构|券商|行业)?研报|多家机构行业研报|(?:机构|券商)研报对.{1,8}(?:分歧|偏多|偏空)"
+)
+SEARCH_TONE_RE = re.compile(r"未检索到|未搜到|未查到|经检索|检索显示")
+BROKER_NAME_RE = re.compile(
+    r"高盛|摩根士丹利|大摩|摩根大通|小摩|巴克莱|瑞银|花旗|美银|富国|野村|汇丰|德意志银行|杰富瑞|伯恩斯坦|"
+    r"招银国际|大公国际|中金公司|中金|第一创业|建银国际|交银国际|海通国际|国泰海通|申万宏源|中泰国际|"
+    r"(?:(?<=^)|(?<=[，。；：、\s与和及]))[一-龥]{2,5}(?:证券|期货|基金|资本|研究院|银行)(?!业|板块|股|指数|ETF|开支)"
+)
+OPINION_CTX_RE = re.compile(r"研报|周报|双周报|策略|点评|认为|指出|预计|提示|统计")
 NAMED_STRAIT_RE = re.compile(r"(?:霍尔木兹|曼德|马六甲|苏伊士|土耳其|台湾|白令|直布罗陀|卡特加特|博斯普鲁斯)海峡")
 CATALYST_CUE_RE = re.compile(
     r"消息|报道|公告|发布|推出|宣布|收购|并购|财报|业绩|营收|净利|订单|政策|规划|免签|"
@@ -2115,6 +2125,9 @@ def cmd_lint(args) -> dict:
                 add("warn", ln_no, "疑似段首AI结论帽或过渡套话")
         if META_AUDIT_RE.search(ln):
             add("warn", ln_no, "正文含内部核查腔/SOP元语言（建议改为面向读者的自然表述）")
+        m_search = SEARCH_TONE_RE.search(ln)
+        if m_search:
+            add("error", ln_no, f"正文含AI搜索工具腔（{m_search.group(0)}），请改写为自然新闻表述（如“截至发稿，相关公司尚未发布公告”）")
         for m in EM_SUFFIX_RE.finditer(ln):
             add("error", ln_no, f"正文含东财板块后缀：{m.group(0)}（应去掉Ⅰ/Ⅱ/Ⅲ）")
         for sent in re.split(r"(?<=[。！？])", ln):
@@ -2193,6 +2206,10 @@ def cmd_lint(args) -> dict:
                 add("warn", None, f"第{i}节首段行情数据堆砌过多（{q_cnt}处），只留2–3只核心龙头关键涨跌，勿罗列全板块成交与换手")
             if len(body_paras) >= 2 and not CATALYST_CUE_RE.search(body_paras[1]):
                 add("warn", None, f"第{i}节前两段均为盘面/行情罗列，未及时切入消息与催化主题")
+        for p in body_paras:
+            orgs = list(dict.fromkeys(m.group(0) for m in BROKER_NAME_RE.finditer(p)))
+            if len(orgs) >= 3 and OPINION_CTX_RE.search(p):
+                add("warn", None, f"第{i}节单段堆砌{len(orgs)}家机构观点（{'、'.join(orgs[:5])}），罗列感过重；每节应精选1–2家最具增量的观点融入叙事")
         sents = [x for x in re.split(r"(?<=[。！？])", paras[-1].strip()) if x.strip()]
         last_sent = sents[-1].strip() if sents else ""
         for w in TAIL_BANS:
