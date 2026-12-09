@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-mkt.py — 财经热点写作的数据与校验工具（financial-hot-article skill v7.5）
+mkt.py — 财经热点写作的数据与校验工具（financial-hot-article）
 
 设计原则
 - 轻量：核心功能只用 Python 标准库；akshare / yfinance 为可选增强
@@ -11,21 +11,24 @@ mkt.py — 财经热点写作的数据与校验工具（financial-hot-article sk
 命令（python mkt.py <命令> -h 查看参数）
   now                      北京时间、星期、今天是否交易日、最近交易日、A股时段、是否走海外复盘
   weekday 2026-07-14       校验某日星期几、是否交易日
-  scan                     第一步热点列表用：指数、成交、涨跌家数、板块两端、资金流、涨停梯队、强制覆盖提示
+  scan                     第一步热点列表用：指数、成交、涨跌家数、板块两端、高成交人气大票、涨停梯队、强制覆盖提示
+  movers [--top 80]        高成交人气大票异动（领涨/领跌，发现未涨停的大市值主线龙头）
+  recap [--no-ledger]      收盘后生成三段收评格式草稿并写入事实底稿
   quote 600519 300308 hk00700 usNVDA   行情；A股双源核对，标注收盘/盘中/旧数据，给出“涨超5%”式写法
   index [--verify]         主要指数、两市成交额（两种口径对照）、涨跌家数（--verify 用全市场计数核对）
-  boards / flow            板块涨幅两端 / 主力资金两端（--type industry|concept）
+  boards / flow            板块涨幅两端 / 主力资金两端（--type industry|concept；--level 1|2|all）
   limit [--date]           涨停/跌停/炸板、封板率、连板梯队、行业聚集
   kline 300308 [--days]    日K线、区间涨跌、涨停日
   reports --kw/--code/--org [--days]   东财研报库检索，报告实际扫描覆盖的日期范围
   news cls [--hours 8] | news stock 300308   财联社电报（翻页覆盖指定时长）/ 个股新闻
-  calendar [--date]        宏观数据日历，逐条标“已公布/未公布”（需 akshare）
+  calendar [--date] [--kw] [--all]     宏观数据日历，逐条标“已公布/未公布”（需 akshare）
   global [--symbols ...]   海外指数、美债、美元、商品、比特币；标注收盘/盘中与交易所日期
-  ledger init              在 ./fha-runs/日期/ 生成事实底稿模板
-  lint 稿件.md [--ledger 底稿.md] [--before 初稿.md]   机械检查 + 底稿对照 + 润色前后比对
-  selftest                 逐个检查数据源
+  ledger init [--force]    在 ./fha-runs/日期/ 生成事实底稿模板
+  lint 稿件.md [--ledger 底稿.md] [--before 初稿.md] [--recap recap.json]   机械检查 + 底稿/收评对照 + 保真比对
+  xqcheck xueqiu.md [--src 目录]       逐条核对雪球附录摘录、用户名与帖子ID
+  selftest                 逐个检查数据源（校验必过项与降级组，不通过退出码为1）
 
-通用参数：--json 输出 JSON；--no-save 不落盘；--out DIR 指定落盘目录
+通用参数：--json 输出 JSON；--raw 输出完整文本；--no-save 不落盘；--out DIR 指定落盘目录
 """
 from __future__ import annotations
 
@@ -824,12 +827,18 @@ def _board_size(x: dict) -> int | None:
     return int((up or 0) + (down or 0)) if up is not None or down is not None else None
 
 
+NOISE_BOARD_RE = re.compile(
+    r"昨日连板|昨日涨停|昨日触板|昨日打|连板|ST板块|次新股|百元股|高价股|低价股|破净股|"
+    r"微盘股|基金重仓|证金持股|融资融券|深股通|沪股通|转融券|富时罗素|标准普尔|MSCI"
+)
+
+
 def _clean_boards(rows: list[dict], top: int, min_size: int) -> tuple[list[dict], list[dict]]:
-    """同名不同层级（如 白酒Ⅱ / 白酒Ⅲ）只留一个；成分股太少的板块不进排行。"""
+    """同名不同层级（如 白酒Ⅱ / 白酒Ⅲ）只留一个；跳过统计噪音标签与成分股太少的板块。"""
     seen, kept, small = set(), [], []
     for x in rows:
         base = re.sub(r"[ⅠⅡⅢⅣ]+$", "", str(x.get("name") or "")).strip()
-        if base in seen:
+        if not base or base in seen or NOISE_BOARD_RE.search(base):
             continue
         seen.add(base)
         size = _board_size(x)
@@ -840,6 +849,78 @@ def _clean_boards(rows: list[dict], top: int, min_size: int) -> tuple[list[dict]
         if len(kept) >= top:
             break
     return kept, small[:5]
+
+
+def _movers_sina(top_n: int = 80) -> tuple[list[dict], str]:
+    url = (f"https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+           f"Market_Center.getHQNodeData?page=1&num={top_n}&sort=amount&asc=0&node=hs_a")
+    rows = http_json(url, headers={"Referer": "https://finance.sina.com.cn/"})
+    out = []
+    for x in rows or []:
+        pct = num(x.get("changepercent"))
+        amt = num(x.get("amount"))
+        if pct is None or amt is None:
+            continue
+        out.append({
+            "code": x.get("symbol"),
+            "name": x.get("name"),
+            "price": num(x.get("trade")),
+            "pct": round(pct, 2),
+            "write_as": phrase(pct),
+            "amount": amt,
+            "amount_text": yi(amt),
+            "turnover": num(x.get("turnoverratio")),
+        })
+    if not out:
+        raise SourceError("empty")
+    return out, "sina"
+
+
+def _movers_em(top_n: int = 80) -> tuple[list[dict], str]:
+    rows = em_clist({"fs": SHSZ_FS, "fid": "f6", "po": 1, "pz": top_n,
+                     "fields": "f12,f13,f14,f2,f3,f6,f8,f20,f100"})
+    out = []
+    for x in rows or []:
+        pct, amt = num(x.get("f3")), num(x.get("f6"))
+        if pct is None or amt is None:
+            continue
+        mkt_p = "sh" if x.get("f13") == 1 else "sz"
+        out.append({
+            "code": f"{mkt_p}{x.get('f12')}",
+            "name": x.get("f14"),
+            "price": num(x.get("f2")),
+            "pct": round(pct, 2),
+            "write_as": phrase(pct),
+            "amount": amt,
+            "amount_text": yi(amt),
+            "turnover": num(x.get("f8")),
+            "industry": x.get("f100"),
+        })
+    if not out:
+        raise SourceError("empty")
+    return out, "eastmoney"
+
+
+def active_movers(top_n: int = 80, min_abs_pct: float = 3.5) -> dict:
+    """高成交人气大票异动：从两市成交额前 top_n 标的里筛出大幅涨跌的核心龙头（含未涨停大票）。"""
+    (rows, src), errs = first_ok(lambda: _movers_sina(top_n), lambda: _movers_em(top_n))
+    surge = sorted([r for r in rows if r["pct"] >= min_abs_pct], key=lambda x: (-x["amount"], -x["pct"]))[:10]
+    plunge = sorted([r for r in rows if r["pct"] <= -min_abs_pct], key=lambda x: (-x["amount"], x["pct"]))[:10]
+    out: dict[str, Any] = {
+        "top_n": len(rows),
+        "min_abs_pct": min_abs_pct,
+        "surge": surge,
+        "plunge": plunge,
+        "source": src,
+        "fetched_at": stamp(),
+    }
+    if errs:
+        out["fallback_errors"] = errs
+    return out
+
+
+def cmd_movers(args) -> dict:
+    return active_movers(args.top, args.min_pct)
 
 
 def boards(kind: str, fid: str, top: int, min_size: int = 5, level: str = "2") -> dict:
@@ -1631,10 +1712,15 @@ def cmd_recap(args) -> dict:
     ic = out["industry_counts"]
     if out["industry_top"] or out["industry_bottom"]:
         maj = ""
+        top_n, bot_n = 4, 5
         if isinstance(ic, dict) and "up" in ic and not ic.get("mismatch"):
             maj = "多数收涨" if ic["up"] > ic["down"] * 1.2 else "多数收跌" if ic["down"] > ic["up"] * 1.2 else "涨跌互现"
+            if ic["up"] > 0:
+                top_n = min(4, ic["up"])
+            if ic["down"] > 0:
+                bot_n = min(5, ic["down"])
         p2 = (f"行业板块{maj}，" if maj else "行业板块方面，") + \
-             f"{'、'.join(out['industry_top'][:4])}板块涨幅居前，{'、'.join(out['industry_bottom'][:5])}板块跌幅居前。"
+             f"{'、'.join(out['industry_top'][:top_n])}板块涨幅居前，{'、'.join(out['industry_bottom'][:bot_n])}板块跌幅居前。"
     p3 = "个股方面，"
     if breadth:
         if breadth["down"] > breadth["up"]:
@@ -1734,6 +1820,7 @@ def cmd_scan(args) -> dict:
     out: dict[str, Any] = {"now": cmd_now(args)}
     tasks: dict[str, Callable[[], Any]] = {
         "index": lambda: cmd_index(argparse.Namespace(verify=False)),
+        "active_movers": active_movers,
         "industry": lambda: boards("industry", "f3", 8),
         "concept": lambda: boards("concept", "f3", 8),
         "industry_flow": lambda: boards("industry", "f62", 5),
@@ -1772,8 +1859,9 @@ def cmd_scan(args) -> dict:
 def scan_gaps(out: dict) -> list[str]:
     """把扫描阶段没拿到的数据汇总成一张清单，agent 照抄进热点列表的“缺口”部分。"""
     gaps: list[str] = []
-    names = {"index": "大盘指数与涨跌家数", "industry": "行业板块排行", "concept": "概念板块排行",
-             "industry_flow": "行业资金流", "limit": "涨停池", "global": "海外与亚太行情", "us_watch": "美股关键个股"}
+    names = {"index": "大盘指数与涨跌家数", "active_movers": "高成交人气大票异动", "industry": "行业板块排行",
+             "concept": "概念板块排行", "industry_flow": "行业资金流", "limit": "涨停池",
+             "global": "海外与亚太行情", "us_watch": "美股关键个股"}
     for k, label in names.items():
         v = out.get(k)
         if isinstance(v, dict) and v.get("error"):
@@ -1846,7 +1934,7 @@ HARD_BANS = ["故事还在发酵", "答案就在下周", "答案在下周", "暗
              "跃然纸上", "正在酝酿新的机会", "拭目以待", "未来可期", "值得持续关注"]
 TAIL_BANS = ["因此", "这也意味着", "从今天盘面来看", "未来仍需关注", "真正决定后续的"]
 RESIDUE = ["好的，", "以下是", "希望对您有帮助", "希望对你有帮助", "（已修改）", "(已修改)", "本文由", "这一段补充",
-           "作为AI", "改写后", "润色后"]
+           "作为AI", "改写后", "润色后", "AI味已消除", "自评分", "自评："]
 SOFT = ["值得注意的是", "不难看出", "毫无疑问", "至关重要", "赋能", "标志着", "彰显", "里程碑", "注入强心剂",
         "遥遥领先", "王者归来"]
 GENERIC_SUBJ = re.compile(r"(?:(?<=^)|(?<=[，。；：！？、“”\s]))(?:有|部分|多家|一些|不少|某些|多位|有关)?"
@@ -1859,6 +1947,42 @@ QUALIFIERS = ["拟", "计划", "预计", "预告", "快报", "可能", "或将",
 NUM_RE = re.compile(r"(涨超|涨近|跌超|跌近|涨约|跌约|超过|不足|约|逾|近|超|拟)?(\d+(?:\.\d+)?)"
                     r"(%|个百分点|万亿元|亿元|万元|亿美元|美元|港元|万亿|亿|万|元|点|倍|只|家|艘|吨|连板|CM|年|月|日)?")
 ATTR_RE = re.compile(r"([一-龥A-Za-z&]{2,10}?)(?:\d{1,2}月\d{1,2}日)?(?:发布的)?(?:研报|报告|公告)?中?(?:此前|近期|日前)?(?:认为|指出|表示|预计|提醒|援引|称)")
+MAIN_FLOW_RE = re.compile(r"主力(?:资金)?(?:净)?(?:流入|流出)|东财.{0,8}?资金流")
+BOARD_FLOW_RE = re.compile(r"(?:板块|行业|概念|元件|通信|电子|银行|半导体)[^，。；\n]{0,6}?吸金\d+(?:\.\d+)?[亿万]?")
+NET_FLOW_RE = re.compile(r"(?:净流入|净流出)\d+(?:\.\d+)?亿")
+ALLOWED_FLOW_CTX = re.compile(r"北向|南向|沪股通|深股通|港股通|ETF|基金|外资|宽基|持仓|SPDR|国债|黄金")
+FORECAST_BANS = ("后市有望", "值得重点布局", "仍有巨大空间", "周一必然高开", "必然高开", "必然大涨", "建议逢低布局")
+AI_CAP_PATTERNS = [
+    re.compile(r"的走强有.{1,14}支撑。"),
+    re.compile(r"^对于.{2,24}的冷暖分化[，,]"),
+    re.compile(r"板块走强的直接触发是"),
+    re.compile(r"(?:^|[，。；\s])(?:接下来我们来看|这并不是说)"),
+]
+EM_SUFFIX_RE = re.compile(r"[一-龥A-Za-z]{2,10}[ⅠⅡⅢⅣ]+")
+SEC_NUM_RE = re.compile(r"^\s*(?:#+\s*)?(0\d)(?:\s+.*)?$")
+DUP_CHAR_RE = re.compile(r"将在在|的是是|已经经|在在\d{4}年")
+META_AUDIT_RE = re.compile(r"单源行情|单源报价|双源核对|英文一手原文|以ETF代替指数|必须严格区分|引述时应以")
+NAMED_STRAIT_RE = re.compile(r"(?:霍尔木兹|曼德|马六甲|苏伊士|土耳其|台湾|白令|直布罗陀|卡特加特|博斯普鲁斯)海峡")
+CATALYST_CUE_RE = re.compile(
+    r"消息|报道|公告|发布|推出|宣布|收购|并购|财报|业绩|营收|净利|订单|政策|规划|免签|"
+    r"统计局|研报|法案|获批|澄清|解禁|传闻|回应|大会|展览|参议员|清单|定价|加息|降息|通胀|冲突|封锁|停运"
+)
+QUOTE_STAT_RE = re.compile(
+    r"(?:涨|跌)(?:超|近|约|逾|幅)?\d+(?:\.\d+)?%|成交(?:额)?(?:达|近|超|逾|约|不足)?\d+(?:\.\d+)?亿|"
+    r"换手(?:率)?(?:达|近|超|逾|约)?\d+(?:\.\d+)?%|(?:收报|报|摸高|下探至)\d+(?:\.\d+)?元|"
+    r"基本收平|几乎收平|微涨|微跌|涨停|跌停"
+)
+
+
+def _split_delivery_body(text: str) -> list[str]:
+    """若交付件含 --- 分隔线且其后为核查清单/数据缺口/雪球附录，仅对分隔线前正文跑正文规则。"""
+    lines = text.splitlines()
+    for idx, ln in enumerate(lines):
+        if re.fullmatch(r"\s*---+\s*", ln):
+            tail = "\n".join(lines[idx + 1 :])
+            if re.search(r"核查清单|数据缺口|雪球讨论摘录", tail):
+                return lines[:idx]
+    return lines
 
 
 def _norm_num(n: str) -> str:
@@ -1868,7 +1992,7 @@ def _norm_num(n: str) -> str:
 def _numbers(text: str) -> Counter:
     c: Counter = Counter()
     for ln in text.splitlines():
-        if re.fullmatch(r"\s*0\d\s*", ln):
+        if SEC_NUM_RE.fullmatch(ln):
             continue
         for m in NUM_RE.finditer(ln):
             c[m.group(0)] += 1
@@ -1888,10 +2012,12 @@ def _ledger_unlinked(ledger: str) -> list[tuple[str, tuple[str, str]]]:
         cells = [c.strip() for c in ln.strip().strip("|").split("|")]
         if len(cells) < 11 or cells[0] in ("编号", "") or set(cells[0]) <= set("-:") or cells[0].startswith("示例"):
             continue
+        row_text = " ".join(cells[1:6])
+        if "数据缺口" in row_text or "未取数" in row_text:
+            continue
         link = cells[6]
         if LINK_RE.search(link):
             continue
-        row_text = " ".join(cells[2:6])
         if ORG_RE.search(cells[4]) or VIEW_RE.search(cells[2] + cells[4] + cells[5]):
             out.append((cells[0], ("error", f"是机构观点，但“链接或落盘文件”一栏没有链接或文件（{link or '空'}）：打开原文补上，补不上就不能写，改列进缺口")))
         else:
@@ -1899,20 +2025,57 @@ def _ledger_unlinked(ledger: str) -> list[tuple[str, tuple[str, str]]]:
     return out
 
 
+def _check_recap_consistency(body_text: str, recap_path: str, add: Callable[[str, int | None, str], None]) -> None:
+    raw = json.loads(Path(recap_path).read_text(encoding="utf-8"))
+    rec = raw.get("result") if isinstance(raw, dict) and "result" in raw else raw
+    if not isinstance(rec, dict):
+        return
+    lead = body_text.split("\n01", 1)[0]
+    for ix in rec.get("indexes") or []:
+        name, pct, close = ix.get("name"), ix.get("pct"), ix.get("close")
+        if not name or pct is None or close is None:
+            continue
+        pct_s = f"{abs(pct):.2f}%"
+        close_s = f"{close:.2f}"
+        if name in lead and (pct_s not in lead or close_s not in lead):
+            add("error", None, f"收评与 recap 不一致：{name} 应含 {pct_s} 与 {close_s}")
+    br = rec.get("breadth") or {}
+    up, down = br.get("up"), br.get("down")
+    if isinstance(up, int) and isinstance(down, int):
+        if down > up and re.search(r"上涨(?:股票|个股)?(?:近|超|约)?\d+只", lead) and not re.search(r"下跌(?:股票|个股)?(?:近|超|约)?\d+只", lead):
+            add("error", None, f"收评涨跌家数方向错误：实际跌多涨少（涨{up}/跌{down}），正文却只写上涨家数")
+        elif up > down and re.search(r"下跌(?:股票|个股)?(?:近|超|约)?\d+只", lead) and not re.search(r"上涨(?:股票|个股)?(?:近|超|约)?\d+只", lead):
+            add("error", None, f"收评涨跌家数方向错误：实际涨多跌少（涨{up}/跌{down}），正文却只写下跌家数")
+    ic = rec.get("industry_counts") or {}
+    ic_up = ic.get("up")
+    if isinstance(ic_up, int) and 0 < ic_up < 4:
+        m_top = re.search(r"([^\n，。；]+)板块涨幅居前", lead)
+        if m_top and len([x for x in m_top.group(1).split("、") if x.strip()]) > ic_up:
+            add("warn", None, f"收评涨幅居前板块数多于上涨行业总数（仅{ic_up}个行业上涨，却列举了更多涨幅居前板块）")
+
+
 def cmd_lint(args) -> dict:
-    text = Path(args.file).read_text(encoding="utf-8")
+    raw_text = Path(args.file).read_text(encoding="utf-8")
+    body_lines = _split_delivery_body(raw_text)
+    text = "\n".join(body_lines)
     issues: list[dict] = []
 
     def add(level, line, msg):
         issues.append({"level": level, "line": line, "msg": msg})
 
     year = args.year or now().year
-    first_sec = next((i for i, l in enumerate(text.splitlines(), 1) if re.fullmatch(r"\s*0\d\s*", l)), 10 ** 9)
-    for ln_no, ln in enumerate(text.splitlines(), 1):
+    first_sec = next((i for i, l in enumerate(body_lines, 1) if SEC_NUM_RE.fullmatch(l)), 10 ** 9)
+    for ln_no, ln in enumerate(body_lines, 1):
         if re.search(r"https?://|www\.", ln):
             add("error", ln_no, "正文含网址")
         if re.search(r"!\[|【图】|\[插图\]", ln) or ln.strip() == "图片":
             add("error", ln_no, "图片占位符")
+        if re.match(r"^\s*#{1,6}\s+\S", ln):
+            add("error", ln_no, "正文含 Markdown 标题标记（#）")
+        if re.match(r"^\s*\|.+\|\s*$", ln):
+            add("error", ln_no, "正文含 Markdown 表格")
+        if re.fullmatch(r"\s*(?:---+|===+)\s*", ln):
+            add("error", ln_no, "正文含独立分隔线")
         for m in re.finditer(r"(?<![\d.])(?:[036]\d{5}|688\d{3}|8[37]\d{4}|4[03]\d{4}|92\d{4})(?:\.(?:SH|SZ|BJ))?"
                              r"(?![\d.%亿万元吨股手只家艘人])", ln):
             add("error", ln_no, f"疑似证券代码：{m.group(0)}")
@@ -1922,12 +2085,14 @@ def cmd_lint(args) -> dict:
         for w in RESIDUE:
             if w in ln:
                 add("error", ln_no, f"编辑残留：{w}")
+        if "不要写入" in ln:
+            add("error", ln_no, "正文残留“不要写入”提示或误用旧数据")
         if "**" in ln or re.search(r"[\U0001F300-\U0001FAFF☀-➿]|━|➡|→", ln):
             add("warn", ln_no, "正文排版装饰（粗体/表情/箭头/分隔线）")
         if re.match(r"\s*[-*•]\s+", ln):
             add("warn", ln_no, "正文出现项目符号")
         for m in re.finditer(r"(涨|跌)(?:幅)?(?:达|至)?(\d+\.\d{2})%", ln if ln_no > first_sec else ""):
-            add("warn", ln_no, f"行情数字过精确：{m.group(0)}，按 SKILL.md 铁律2写成约数（核心事件数字除外）")
+            add("warn", ln_no, f"行情数字过精确：{m.group(0)}，应写成约数（核心事件数字除外）")
         for m in re.finditer(r"(\d{1,2})月(\d{1,2})日[（(](?:周|星期)([一二三四五六日天])[）)]", ln):
             try:
                 d = dt.date(year, int(m.group(1)), int(m.group(2)))
@@ -1938,27 +2103,56 @@ def cmd_lint(args) -> dict:
                 add("error", ln_no, f"日期不存在：{m.group(0)}")
         for w in SOFT:
             if w in ln:
-                add("info", ln_no, f"空泛/拔高用语，按 polish-and-gate.md 判断是否删除：{w}")
+                add("info", ln_no, f"空泛/拔高用语，建议删除：{w}")
+        if ln_no > 1 and ("强行修复" in ln or "剧烈撕裂" in ln):
+            add("warn", ln_no, "正文出现情绪强词（强行修复/剧烈撕裂）")
+        if re.search(r"或许可能|可能在一定程度上|或许在一定程度上|首先.{2,40}其次.{2,40}最后|随着.{1,15}的发展", ln):
+            add("warn", ln_no, "疑似AI模板句式或堆叠限定词")
+        if DUP_CHAR_RE.search(ln):
+            add("warn", ln_no, "疑似重复字笔误")
+        for pat in AI_CAP_PATTERNS:
+            if pat.search(ln):
+                add("warn", ln_no, "疑似段首AI结论帽或过渡套话")
+        if META_AUDIT_RE.search(ln):
+            add("warn", ln_no, "正文含内部核查腔/SOP元语言（建议改为面向读者的自然表述）")
+        for m in EM_SUFFIX_RE.finditer(ln):
+            add("error", ln_no, f"正文含东财板块后缀：{m.group(0)}（应去掉Ⅰ/Ⅱ/Ⅲ）")
         for sent in re.split(r"(?<=[。！？])", ln):
             for m in GENERIC_SUBJ.finditer(sent):
                 if not MEDIA_CUE.search(sent[: m.start()]):
-                    add("error", ln_no, f"笼统归因没有点名信源：“{m.group(0)}”，按 SKILL.md 铁律4写出具体机构或媒体")
+                    add("error", ln_no, f"笼统归因没有点名信源：“{m.group(0)}”，必须写出具体机构或媒体")
+            for w in FORECAST_BANS:
+                if w in sent and not (ORG_RE.search(sent) or ATTR_RE.search(sent) or MEDIA_CUE.search(sent)):
+                    add("error", ln_no, f"无机构归因的后市预测/投资建议：{w}")
+            if NET_FLOW_RE.search(sent) and not ALLOWED_FLOW_CTX.search(sent):
+                add("error", ln_no, f"正文疑似含东财主力资金净流入/流出：{sent[:30]}")
         for m in PLACEHOLDER.finditer(ln):
             add("error", ln_no, f"信源占位写法：{m.group(0)}")
         if re.search(r"雪球(?:用户|网友|上)?@|雪球用户", ln):
-            add("error", ln_no, "正文出现雪球用户发言：雪球讨论只放文后附录 xueqiu.md（polish-and-gate.md）")
-        if re.search(r"主力(?:资金)?净(?:流入|流出)", ln):
-            add("error", ln_no, "正文含东财主力资金净流入/流出：按 SKILL.md 铁律不进正文，请改用真实成交额、换手率或涨跌幅")
+            add("error", ln_no, "正文出现雪球用户发言：雪球讨论只放文后附录 xueqiu.md")
+        if MAIN_FLOW_RE.search(ln) or BOARD_FLOW_RE.search(ln):
+            add("error", ln_no, "正文含东财主力资金流或板块吸金表达：请改用真实成交额、换手率或涨跌幅")
 
-    # 节尾检查：编号行把正文切成节，看每节小标题长度和最后一段的最后一句
+    # 节尾与小标题检查：编号行把正文切成节，看每节小标题长度、硬数字与最后一句
     sections, cur = [], []
-    for ln in text.splitlines():
-        if re.fullmatch(r"\s*0\d\s*", ln):
+    for ln in body_lines:
+        m_sec = SEC_NUM_RE.fullmatch(ln)
+        if m_sec:
             sections.append(cur)
-            cur = []
+            rest = ln[ln.find(m_sec.group(1)) + len(m_sec.group(1)) :].strip()
+            cur = [rest] if rest else []
         else:
             cur.append(ln)
     sections.append(cur)
+
+    # 导语与 01 节精确收盘点位重复检测
+    if len(sections) > 1:
+        lead_pts = set(re.findall(r"\d{3,5}\.\d{2}点", "\n".join(sections[0])))
+        sec1_txt = "\n".join(sections[1])
+        for pt in sorted(lead_pts):
+            if pt in sec1_txt:
+                add("warn", None, f"导语与01节重复精确收盘点位：{pt}")
+
     for i, sec in enumerate(sections[1:], 1):
         heading_lines: list[str] = []
         for raw_ln in sec:
@@ -1970,19 +2164,35 @@ def cmd_lint(args) -> dict:
             if s.endswith("。") or len(s) > 45:
                 break
             heading_lines.append(s)
-        if len(heading_lines) == 1 and len(heading_lines[0]) > 14:
+        if len(heading_lines) == 1 and len(heading_lines[0]) > 12:
             h = heading_lines[0]
-            add("warn", None, f"第{i}节小标题偏长（{len(h)}字）：{h[:20]}，按 mode-multi.md 压至单行12字以内或拆为两行短标")
-        elif len(heading_lines) >= 2:
+            add("warn", None, f"第{i}节小标题偏长（{len(h)}字）：{h[:20]}，应压至单行12字以内或拆为两行短标")
+        elif len(heading_lines) == 2:
             for h in heading_lines:
-                if len(h) > 12:
-                    add("warn", None, f"第{i}节小标题偏长（{len(h)}字）：{h[:20]}，按 mode-multi.md 拆为两行时每行不超过10字")
+                if len(h) > 10:
+                    add("warn", None, f"第{i}节小标题偏长（{len(h)}字）：{h[:20]}，拆为两行时每行不超过10字")
                     break
+        elif len(heading_lines) > 2:
+            add("warn", None, f"第{i}节小标题超过2行（{len(heading_lines)}行）")
         body = "\n".join(sec)
         body = re.split(r"\n\s*(?:风险提示|数据来源)", body)[0]
+        if len(_numbers(body)) < 2:
+            add("warn", None, f"第{i}节硬数字偏少（不足2个）")
         paras = [p for p in body.split("\n\n") if p.strip()]
         if not paras:
             continue
+        body_paras = paras[1:] if heading_lines and paras[0].strip() == "\n".join(heading_lines).strip() else paras
+        if not body_paras:
+            body_paras = paras
+        lead_p = body_paras[0].strip()
+        if not CATALYST_CUE_RE.search(lead_p):
+            if len(lead_p) > 130:
+                add("warn", None, f"第{i}节首段纯盘面描述过长（{len(lead_p)}字），应压至1–2句抓重点后直接进入消息主题")
+            q_cnt = len(QUOTE_STAT_RE.findall(lead_p))
+            if q_cnt >= 6:
+                add("warn", None, f"第{i}节首段行情数据堆砌过多（{q_cnt}处），只留2–3只核心龙头关键涨跌，勿罗列全板块成交与换手")
+            if len(body_paras) >= 2 and not CATALYST_CUE_RE.search(body_paras[1]):
+                add("warn", None, f"第{i}节前两段均为盘面/行情罗列，未及时切入消息与催化主题")
         sents = [x for x in re.split(r"(?<=[。！？])", paras[-1].strip()) if x.strip()]
         last_sent = sents[-1].strip() if sents else ""
         for w in TAIL_BANS:
@@ -1990,9 +2200,32 @@ def cmd_lint(args) -> dict:
                 add("error", None, f"第{i}节结尾是总结句：{last_sent[:30]}…")
                 break
 
+    first_nonempty = next((l.strip() for l in body_lines if l.strip()), "")
+    if len(first_nonempty) > 45 and first_nonempty.endswith("。"):
+        add("warn", None, "正文疑似缺少主标题（首行过长且以句号结尾）")
+    if "该海峡" in text and not NAMED_STRAIT_RE.search(text.split("该海峡", 1)[0]):
+        add("warn", None, "悬空指代“该海峡”：前文未点明具体海峡名称")
+    if "风险提示" not in text:
+        add("warn", None, "正文缺少“风险提示”")
+    if "数据来源" not in text:
+        add("warn", None, "正文缺少“数据来源”")
+
+    if getattr(args, "recap", None):
+        _check_recap_consistency(text, args.recap, add)
+
     report: dict[str, Any] = {"file": args.file}
     if args.ledger:
         ledger = Path(args.ledger).read_text(encoding="utf-8")
+        if "ETF代替指数" in ledger and "费城半导体指数" in text and not re.search(r"SOXX|ETF", text):
+            add("error", None, "底稿含 ETF代替指数（SOXX），但正文写成了“费城半导体指数”且未注明ETF替代")
+        for ln in ledger.splitlines():
+            if "不要写入" in ln or "旧数据" in ln:
+                cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+                if len(cells) >= 4:
+                    bad_val = re.search(r"-?\d+(?:\.\d+)?%", cells[3])
+                    subject = cells[2].split("（")[0].strip()
+                    if bad_val and subject and len(subject) >= 2 and subject[:4] in text and bad_val.group(0) in text:
+                        add("error", None, f"底稿标记为旧数据/不要写入的数值被写入正文：{subject[:10]} {bad_val.group(0)}")
         led_nums = {_norm_num(m.group(2)) for m in NUM_RE.finditer(ledger)}
         missing = []
         for tok in _numbers(text):
@@ -2011,13 +2244,14 @@ def cmd_lint(args) -> dict:
         report["ledger_missing_numbers"] = missing
         for row_id, why in _ledger_unlinked(ledger):
             add(why[0], None, f"底稿第{row_id}行{why[1]}")
-        body_only = "\n".join(l for l in text.splitlines() if not re.match(r"\s*(?:数据来源|风险提示)", l))
+        body_only = "\n".join(l for l in body_lines if not re.match(r"\s*(?:数据来源|风险提示)", l))
         for org in sorted({m.group(0) for m in ORG_RE.finditer(body_only)}):
             if org not in ledger:
                 add("error", None, f"正文提到的机构不在底稿里：{org}")
 
     if args.before:
-        before = Path(args.before).read_text(encoding="utf-8")
+        before_raw = Path(args.before).read_text(encoding="utf-8")
+        before = "\n".join(_split_delivery_body(before_raw))
         if before.strip() == text.strip():
             add("warn", None, "终稿与初稿完全相同：第四步的检查和去AI味没有产生任何修改，确认这一步确实做过；交付时注明“未做修订”")
         nb, na = _numbers(before), _numbers(text)
@@ -2133,6 +2367,29 @@ def _must(v: Any) -> Any:
     return v
 
 
+SELFTEST_REQUIRED = (
+    "sina 行情",
+    "腾讯 行情",
+    "交易日（K线推断）",
+    "腾讯 K线",
+    "东财 研报库",
+    "财联社 电报直连",
+    "Yahoo 直连",
+)
+SELFTEST_GROUPS = {
+    "板块": ("东财 板块(直连)", "东财 板块(akshare)", "新浪 板块"),
+    "涨跌家数": ("东财 涨跌家数(ulist)", "乐咕 涨跌家数(akshare)"),
+}
+
+
+def evaluate_selftest_results(results: list[dict[str, Any]]) -> tuple[bool, list[str], dict[str, bool]]:
+    by_name = {r["source"]: bool(r.get("ok")) for r in results}
+    required_failed = [name for name in SELFTEST_REQUIRED if not by_name.get(name)]
+    group_status = {g: any(by_name.get(s) for s in srcs) for g, srcs in SELFTEST_GROUPS.items()}
+    passed = not required_failed and all(group_status.values())
+    return passed, required_failed, group_status
+
+
 def cmd_selftest(args) -> dict:
     checks = {
         "sina 行情": lambda: sina_quotes(["sh600519"])["sh600519"]["price"],
@@ -2182,8 +2439,10 @@ def cmd_selftest(args) -> dict:
         else:
             res.append({"source": name, "ok": False, "error": str(v)[:160]})
     HEALTH_BYPASS = False
-    return {"results": res, "fetched_at": stamp(), "elapsed_s": round(time.time() - t_all, 1),
-            "tip": "板块三个源至少一个可用即可；首次使用再跑一次 `index --verify`，确认涨跌家数两种统计一致"}
+    passed, required_failed, group_status = evaluate_selftest_results(res)
+    return {"passed": passed, "required_failed": required_failed, "group_status": group_status,
+            "results": res, "fetched_at": stamp(), "elapsed_s": round(time.time() - t_all, 1),
+            "tip": "板块三个源至少一个可用、涨跌家数两个源至少一个可用、7项核心源全通过即验收通过；首次使用再跑 `index --verify`"}
 
 
 # ================================================================ 输出
@@ -2250,6 +2509,11 @@ def render_compact(cmd: str, obj: Any, args: Any = None) -> str:
             lines.append(_fmt_boards_line("行业板块", obj.get("industry"), 5, "pct"))
         if "concept" in obj:
             lines.append(_fmt_boards_line("概念板块", obj.get("concept"), 5, "pct"))
+        am = obj.get("active_movers")
+        if isinstance(am, dict) and not am.get("error"):
+            su = "、".join(f"{x['name']}({x['pct']}%/{x['amount_text']})" for x in (am.get("surge") or [])[:6]) or "无"
+            pl = "、".join(f"{x['name']}({x['pct']}%/{x['amount_text']})" for x in (am.get("plunge") or [])[:6]) or "无"
+            lines.append(f"高成交人气大票异动 [{am.get('source', '')}]: 领涨={su} | 领跌={pl}")
         if "industry_flow" in obj:
             lines.append(_fmt_boards_line("行业资金流(仅扫描线索，不进正文)", obj.get("industry_flow"), 3, "flow"))
         lim = obj.get("limit") or {}
@@ -2337,6 +2601,12 @@ def render_compact(cmd: str, obj: Any, args: Any = None) -> str:
             lines.append("跌停: " + "、".join(f"{x.get('name')}[{x.get('industry')}]" for x in dt_list[:15]))
         return "\n".join(lines) + footer
 
+    if cmd == "movers":
+        lines = [f"高成交人气大票异动（前{obj.get('top_n')}成交额，阈值±{obj.get('min_abs_pct')}%） [{obj.get('source')}]"]
+        lines.append("领涨: " + ("、".join(f"{x['name']}({x['pct']}%/{x['amount_text']})" for x in obj.get("surge") or []) or "无"))
+        lines.append("领跌: " + ("、".join(f"{x['name']}({x['pct']}%/{x['amount_text']})" for x in obj.get("plunge") or []) or "无"))
+        return "\n".join(lines) + footer
+
     return render(obj)
 
 
@@ -2363,6 +2633,7 @@ def main() -> None:
                        help="行业层级：1=一级（约31个），2=二级（约128个，默认），all=一二三级混排")
     s = sub.add_parser("limit"); s.add_argument("--date")
     s = sub.add_parser("scan"); s.add_argument("--date")
+    s = sub.add_parser("movers"); s.add_argument("--top", type=int, default=80); s.add_argument("--min-pct", type=float, default=3.5)
     s = sub.add_parser("recap"); s.add_argument("--no-ledger", action="store_true", help="不写入事实底稿")
     s = sub.add_parser("kline"); s.add_argument("code"); s.add_argument("--days", type=int, default=30)
     s = sub.add_parser("reports")
@@ -2378,6 +2649,7 @@ def main() -> None:
     s = sub.add_parser("global"); s.add_argument("--symbols", nargs="*")
     s = sub.add_parser("ledger"); s.add_argument("action", choices=["init"]); s.add_argument("--force", action="store_true")
     s = sub.add_parser("lint"); s.add_argument("file"); s.add_argument("--ledger"); s.add_argument("--before")
+    s.add_argument("--recap", help="recap 落盘 JSON 路径，核对收评精确涨跌幅、点位与涨跌家数方向")
     s.add_argument("--year", type=int)
     s = sub.add_parser("xqcheck"); s.add_argument("file"); s.add_argument("--src", help="xueqiu-scraper 原始输出所在目录（默认与 xueqiu.md 同目录）")
     sub.add_parser("selftest")
@@ -2407,6 +2679,8 @@ def main() -> None:
     else:
         print(render_compact(args.cmd, result, args))
     if args.cmd in ("lint", "xqcheck") and isinstance(result, dict) and result.get("errors"):
+        sys.exit(1)
+    if args.cmd == "selftest" and isinstance(result, dict) and not result.get("passed", True):
         sys.exit(1)
 
 
