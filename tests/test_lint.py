@@ -262,6 +262,35 @@ CXO高位回调
         self.assertEqual(res_good["errors"], 0, res_good["issues"])
         self.assertFalse(any("AI搜索工具腔" in m or "堆砌" in m or "内部核查腔" in m for m in msgs_good), msgs_good)
 
+    def test_org_regex_no_false_positives_and_long_paragraph_warn(self):
+        long_p = "今天产业资本与社会资本持续关注半导体行业设备支出，能源价格回落与资本成本下行支撑美股科技股与股指期货走强。" + ("公司推进产能扩张与产品交付验证工作稳步落地。" * 10)
+        doc = f"""市场聚焦算力与半导体主线
+
+A股三大指数今日回调，沪指跌1.24%，收报3618.69点。
+
+01
+算力硬件回撤
+
+今日中际旭创跌超9%，成交额达253亿元。
+
+据证券时报与上海证券报报道，{long_p}
+
+风险提示：市场有风险，投资需谨慎。
+数据来源：新浪、腾讯、证券时报、上海证券报。
+"""
+        res = run_lint_text(doc, ledger=VALID_LEDGER)
+        msgs = [i["msg"] for i in res["issues"]]
+        self.assertEqual(res["errors"], 0, res["issues"])
+        self.assertTrue(any("段落偏长" in m for m in msgs), msgs)
+
+    def test_before_soft_qualifiers_downgraded_to_info(self):
+        before = "行业设备支出支撑市场预期。公司预计投资100亿元。\n\n风险提示：有。\n数据来源：公告。"
+        after = "行业设备支出持续增长。公司预计投资100亿元。\n\n风险提示：有。\n数据来源：公告。"
+        res = run_lint_text(after, before=before)
+        self.assertEqual(res["errors"], 0, res["issues"])
+        self.assertEqual(res["warnings"], 0, res["issues"])
+        self.assertTrue(any(i["level"] == "info" and "市场预期" in i["msg"] for i in res["issues"]), res["issues"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -110,6 +110,36 @@ class MktCoreTest(unittest.TestCase):
         self.assertEqual([x["name"] for x in res["surge"]], ["海光信息", "摩尔线程"])
         self.assertEqual([x["name"] for x in res["plunge"]], ["药明康德"])
 
+    def test_active_movers_intraday_pulse(self):
+        fake_rows = [
+            mkt._attach_intraday_metrics(
+                {"code": "sz002281", "name": "光迅科技", "pct": 5.02, "amount": 7.6e9, "amount_text": "76.0亿"},
+                "sz002281", "光迅科技", 5.02, 101.78, 111.96, 96.69
+            ),
+            mkt._attach_intraday_metrics(
+                {"code": "sh600519", "name": "贵州茅台", "pct": 0.50, "amount": 5.0e9, "amount_text": "50.0亿"},
+                "sh600519", "贵州茅台", 0.50, 1500.0, 1515.0, 1490.0
+            ),
+        ]
+        with patch.object(mkt, "_movers_sina", return_value=(fake_rows, "sina")):
+            res = mkt.active_movers(top_n=80, min_abs_pct=3.5)
+        self.assertEqual([x["name"] for x in res["intraday_pulse"]], ["光迅科技"])
+        self.assertTrue(res["intraday_pulse"][0]["touched_limit_up"])
+        self.assertEqual(res["intraday_pulse"][0]["high_pct"], 10.0)
+        self.assertEqual(res["intraday_pulse"][0]["amp_pct"], 15.0)
+
+    def test_news_cls_afternoon_alerts(self):
+        fake_rows = [
+            {"time": "12-15 10:00", "title": "早间异动", "content": "某公司突发公告"},
+            {"time": "12-15 13:13", "title": "美股期货短线拉升", "content": "午后纳指期货拉升，英伟达突传账期消息"},
+            {"time": "12-15 14:10", "title": "光迅科技直线拉升触及涨停", "content": "午后光迅科技直线拉升触及涨停"},
+        ]
+        with patch.object(mkt, "cls_telegraph", return_value=(fake_rows, {"complete": True})):
+            res = mkt.cmd_news(argparse.Namespace(kind="cls", hours=8, important=True, limit=60))
+        self.assertEqual(len(res["afternoon_alerts"]), 2)
+        self.assertIn("美股期货短线拉升", res["afternoon_alerts"][0]["title"])
+        self.assertIn("光迅科技直线拉升触及涨停", res["afternoon_alerts"][1]["title"])
+
 
 if __name__ == "__main__":
     unittest.main()

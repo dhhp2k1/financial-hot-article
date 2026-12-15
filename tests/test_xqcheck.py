@@ -54,6 +54,19 @@ class XqcheckTest(unittest.TestCase):
             self.assertTrue(any("摘录" in m for m in msgs))
             self.assertTrue(any("点赞" in m for m in msgs))
 
+    def test_valid_skip_when_scraper_not_installed(self):
+        with tempfile.TemporaryDirectory() as td:
+            xq = Path(td) / "xueqiu.md"
+            xq.write_text(
+                "雪球讨论摘录（供选用，不随正文发布）\n\n"
+                "状态：已跳过（当前环境未安装 `xueqiu-scraper` 技能，工作区亦无 `xq-` 开头原始抓取文件）。",
+                encoding="utf-8",
+            )
+            res = mkt.cmd_xqcheck(argparse.Namespace(file=str(xq), src=None))
+            self.assertEqual(res["errors"], 0, res["issues"])
+            self.assertEqual(res["warnings"], 0, res["issues"])
+            self.assertTrue(any(i["level"] == "info" and "跳过" in i["msg"] for i in res["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()

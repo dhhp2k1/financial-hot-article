@@ -851,6 +851,22 @@ def _clean_boards(rows: list[dict], top: int, min_size: int) -> tuple[list[dict]
     return kept, small[:5]
 
 
+def _attach_intraday_metrics(item: dict, code: str | None, name: str | None, pct: float,
+                             prev: float | None, high: float | None, low: float | None,
+                             amp: float | None = None) -> dict:
+    if prev and prev > 0 and high is not None and low is not None and high >= low > 0:
+        high_pct = round((high - prev) / prev * 100, 2)
+        low_pct = round((low - prev) / prev * 100, 2)
+        amp_pct = round(amp if amp is not None else (high - low) / prev * 100, 2)
+        lim_pct = limit_ratio(code or "", name or "") * 100
+        touched_lu = high_pct >= lim_pct - 0.15 and (high_pct - pct) >= 1.5
+        item.update({"high_pct": high_pct, "low_pct": low_pct, "amp_pct": amp_pct,
+                     "touched_limit_up": touched_lu})
+    elif amp is not None:
+        item["amp_pct"] = round(amp, 2)
+    return item
+
+
 def _movers_sina(top_n: int = 80) -> tuple[list[dict], str]:
     url = (f"https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
            f"Market_Center.getHQNodeData?page=1&num={top_n}&sort=amount&asc=0&node=hs_a")
@@ -861,7 +877,7 @@ def _movers_sina(top_n: int = 80) -> tuple[list[dict], str]:
         amt = num(x.get("amount"))
         if pct is None or amt is None:
             continue
-        out.append({
+        item = {
             "code": x.get("symbol"),
             "name": x.get("name"),
             "price": num(x.get("trade")),
@@ -870,7 +886,10 @@ def _movers_sina(top_n: int = 80) -> tuple[list[dict], str]:
             "amount": amt,
             "amount_text": yi(amt),
             "turnover": num(x.get("turnoverratio")),
-        })
+        }
+        _attach_intraday_metrics(item, item["code"], item["name"], item["pct"],
+                                 num(x.get("settlement")), num(x.get("high")), num(x.get("low")))
+        out.append(item)
     if not out:
         raise SourceError("empty")
     return out, "sina"
@@ -878,14 +897,14 @@ def _movers_sina(top_n: int = 80) -> tuple[list[dict], str]:
 
 def _movers_em(top_n: int = 80) -> tuple[list[dict], str]:
     rows = em_clist({"fs": SHSZ_FS, "fid": "f6", "po": 1, "pz": top_n,
-                     "fields": "f12,f13,f14,f2,f3,f6,f8,f20,f100"})
+                     "fields": "f12,f13,f14,f2,f3,f6,f7,f8,f15,f16,f18,f20,f100"})
     out = []
     for x in rows or []:
         pct, amt = num(x.get("f3")), num(x.get("f6"))
         if pct is None or amt is None:
             continue
         mkt_p = "sh" if x.get("f13") == 1 else "sz"
-        out.append({
+        item = {
             "code": f"{mkt_p}{x.get('f12')}",
             "name": x.get("f14"),
             "price": num(x.get("f2")),
@@ -895,22 +914,28 @@ def _movers_em(top_n: int = 80) -> tuple[list[dict], str]:
             "amount_text": yi(amt),
             "turnover": num(x.get("f8")),
             "industry": x.get("f100"),
-        })
+        }
+        _attach_intraday_metrics(item, item["code"], item["name"], item["pct"],
+                                 num(x.get("f18")), num(x.get("f15")), num(x.get("f16")), num(x.get("f7")))
+        out.append(item)
     if not out:
         raise SourceError("empty")
     return out, "eastmoney"
 
 
 def active_movers(top_n: int = 80, min_abs_pct: float = 3.5) -> dict:
-    """高成交人气大票异动：从两市成交额前 top_n 标的里筛出大幅涨跌的核心龙头（含未涨停大票）。"""
+    """高成交人气大票异动：从两市成交额前 top_n 标的里筛出大幅涨跌的核心龙头（含盘中脉冲/触板回落大票）。"""
     (rows, src), errs = first_ok(lambda: _movers_sina(top_n), lambda: _movers_em(top_n))
     surge = sorted([r for r in rows if r["pct"] >= min_abs_pct], key=lambda x: (-x["amount"], -x["pct"]))[:10]
     plunge = sorted([r for r in rows if r["pct"] <= -min_abs_pct], key=lambda x: (-x["amount"], x["pct"]))[:10]
+    pulse = sorted([r for r in rows if r.get("touched_limit_up") or (r.get("amp_pct") or 0) >= 10.0],
+                   key=lambda x: (-x["amount"], -(x.get("amp_pct") or 0)))[:8]
     out: dict[str, Any] = {
         "top_n": len(rows),
         "min_abs_pct": min_abs_pct,
         "surge": surge,
         "plunge": plunge,
+        "intraday_pulse": pulse,
         "source": src,
         "fetched_at": stamp(),
     }
@@ -923,9 +948,19 @@ def cmd_movers(args) -> dict:
     return active_movers(args.top, args.min_pct)
 
 
+def _retry_em(fn: Callable[[], Any], delay: float = 0.6) -> Any:
+    try:
+        return fn()
+    except NetDown:
+        raise
+    except Exception:  # noqa: BLE001
+        time.sleep(delay)
+        return fn()
+
+
 def boards(kind: str, fid: str, top: int, min_size: int = 5, level: str = "2") -> dict:
     top = min(top, 100)
-    srcs = {"eastmoney": lambda: _boards_em(kind, fid, top, level),
+    srcs = {"eastmoney": lambda: _retry_em(lambda: _boards_em(kind, fid, top, level)),
             "eastmoney via akshare": lambda: _boards_ak(kind, fid, top, level),
             "sina": lambda: _boards_sina(kind, fid, top)}
     errs, used, hi, lo = [], None, [], []
@@ -1176,6 +1211,23 @@ def cls_telegraph(hours: float, important: bool, maxlen: int = 600) -> tuple[lis
     return out, cov
 
 
+AFTERNOON_ALERT_RE = re.compile(r"直线拉升|突发|触及涨停|直线封板|封板|期货.{0,8}拉升|异动|跌停|暴涨|暴跌")
+
+
+def _extract_afternoon_alerts(rows: list[dict]) -> list[dict]:
+    alerts = []
+    for r in rows:
+        t = str(r.get("time") or "")
+        if not re.search(r"\b(1[3-9]|2[0-3]):\d{2}", t):
+            continue
+        txt = f"{r.get('title') or ''} {r.get('content') or ''}"
+        if AFTERNOON_ALERT_RE.search(txt):
+            alerts.append(r)
+        if len(alerts) >= 10:
+            break
+    return alerts
+
+
 def cmd_news(args) -> dict:
     if args.kind == "cls":
         try:
@@ -1188,7 +1240,9 @@ def cmd_news(args) -> dict:
                     for _, r in df.iloc[::-1].iterrows()]
             cov = {"complete": False, "note": f"直连失败（{e}），akshare 只返回最新20条"}
             src = "财联社电报 via akshare"
-        return {"kind": "cls", "coverage": cov, "count": len(rows), "rows": rows[: args.limit], "source": src,
+        return {"kind": "cls", "coverage": cov, "count": len(rows),
+                "afternoon_alerts": _extract_afternoon_alerts(rows),
+                "rows": rows[: args.limit], "source": src,
                 "fetched_at": stamp(),
                 "note": "coverage.complete=false 时更早的电报没拿到，用带日期的搜索补齐；核对事件时间与发布时间"}
     ak = need_akshare()
@@ -1577,7 +1631,7 @@ def board_counts(kind: str = "industry", level: str = "2") -> dict:
 
     def from_em():
         used["s"] = "eastmoney"
-        return _boards_em(kind, "f3", 100, level)[0]
+        return _retry_em(lambda: _boards_em(kind, "f3", 100, level))[0]
 
     def from_ak():
         used["s"] = "eastmoney via akshare"
@@ -1667,6 +1721,8 @@ def cmd_recap(args) -> dict:
         out["industry_bottom"] = [strip(x["name"]) for x in b["bottom"]]
         out["industry_source"] = b["source"]
         out["industry_level"] = b.get("level_note")
+        if b["source"] == "sina":
+            warn.append("行业板块已降级为新浪老旧分类（如摩托车/陶瓷等），建议重跑 boards --type industry 或改用东财主流行业板块名")
         ic0 = out["industry_counts"]
         if isinstance(ic0, dict) and "up" in ic0 and (ic0.get("source"), ic0.get("level")) != (b["source"], b.get("level")):
             ic0["mismatch"] = True
@@ -1942,8 +1998,8 @@ GENERIC_SUBJ = re.compile(r"(?:(?<=^)|(?<=[，。；：！？、“”\s]))(?:�
                           r"(?:普遍|均|也|则)?(?:认为|指出|表示|预计|称|提醒|分析|判断)")
 PLACEHOLDER = re.compile(r"某(?:券商|机构|投行|媒体|公司|研究所|分析师)|\{(?:券商|媒体|投行|公司|机构)[^}]*\}")
 MEDIA_CUE = re.compile(r"据.{1,20}?(?:报道|消息|电|披露|援引)|援引|.{1,12}?报道(?:称|指出)?")
-QUALIFIERS = ["拟", "计划", "预计", "预告", "快报", "可能", "或将", "据称", "市场预期", "截至", "此前", "近期",
-              "尚未", "草案", "初步"]
+QUALIFIERS = ["拟", "计划", "预计", "预告", "快报", "可能", "或将", "据称", "截至", "尚未", "草案", "初步"]
+SOFT_QUALIFIERS = ["市场预期", "此前", "近期"]
 NUM_RE = re.compile(r"(涨超|涨近|跌超|跌近|涨约|跌约|超过|不足|约|逾|近|超|拟)?(\d+(?:\.\d+)?)"
                     r"(%|个百分点|万亿元|亿元|万元|亿美元|美元|港元|万亿|亿|万|元|点|倍|只|家|艘|吨|连板|CM|年|月|日)?")
 ATTR_RE = re.compile(r"([一-龥A-Za-z&]{2,10}?)(?:\d{1,2}月\d{1,2}日)?(?:发布的)?(?:研报|报告|公告)?中?(?:此前|近期|日前)?(?:认为|指出|表示|预计|提醒|援引|称)")
@@ -2010,8 +2066,17 @@ def _numbers(text: str) -> Counter:
 
 
 # 机构名：正文里出现的必须能在底稿里找到；底稿里的机构观点必须有可回查的链接或落盘文件。
-ORG_RE = re.compile(r"高盛|摩根士丹利|大摩|摩根大通|小摩|巴克莱|瑞银|花旗|美银|富国|野村|汇丰|德意志银行|杰富瑞|伯恩斯坦"
-                    r"|[一-龥]{2,6}(?:证券|期货|基金|资本|研究院|银行)(?!业|板块|股|指数|ETF)")
+ORG_RE = re.compile(
+    r"高盛|摩根士丹利|大摩|摩根大通|小摩|巴克莱|瑞银|花旗|美银|富国|野村|汇丰|德意志银行|杰富瑞|伯恩斯坦"
+    r"|(?:(?<=^)|(?<=[，。；：、\s（(「“与和及的据]))[一-龥]{2,5}(?:证券|期货|基金|资本|研究院|银行)"
+    r"(?!业|板块|股|指数|ETF|报|开支|成本|市场|运作|价格|报价|合约)"
+)
+ORG_STOPWORDS = {
+    "产业资本", "社会资本", "长期资本", "耐心资本", "国有资本", "民间资本", "风险资本", "金融资本",
+    "股指期货", "指数期货", "国债期货", "商品期货", "原油期货", "黄金期货", "白银期货", "国际期货",
+    "平准基金", "社保基金", "公募基金", "私募基金", "产业基金", "大基金", "养老基金",
+    "商业银行", "中央银行", "投资银行", "人民银行", "民营银行", "外资银行",
+}
 LINK_RE = re.compile(r"https?://|\.json|\.pdf|\.html?|\.md\b|同上")
 VIEW_RE = re.compile(r"研报|报告|观点|认为|指出|预计|策略|评级|目标价")
 
@@ -2207,6 +2272,8 @@ def cmd_lint(args) -> dict:
             if len(body_paras) >= 2 and not CATALYST_CUE_RE.search(body_paras[1]):
                 add("warn", None, f"第{i}节前两段均为盘面/行情罗列，未及时切入消息与催化主题")
         for p in body_paras:
+            if len(p) > 260:
+                add("warn", None, f"第{i}节有段落偏长（{len(p)}字），建议拆分为80–160字短段以适配移动端阅读")
             orgs = list(dict.fromkeys(m.group(0) for m in BROKER_NAME_RE.finditer(p)))
             if len(orgs) >= 3 and OPINION_CTX_RE.search(p):
                 add("warn", None, f"第{i}节单段堆砌{len(orgs)}家机构观点（{'、'.join(orgs[:5])}），罗列感过重；每节应精选1–2家最具增量的观点融入叙事")
@@ -2263,7 +2330,7 @@ def cmd_lint(args) -> dict:
             add(why[0], None, f"底稿第{row_id}行{why[1]}")
         body_only = "\n".join(l for l in body_lines if not re.match(r"\s*(?:数据来源|风险提示)", l))
         for org in sorted({m.group(0) for m in ORG_RE.finditer(body_only)}):
-            if org not in ledger:
+            if org not in ledger and not any(org == sw or org.endswith(sw) for sw in ORG_STOPWORDS):
                 add("error", None, f"正文提到的机构不在底稿里：{org}")
 
     if args.before:
@@ -2280,6 +2347,10 @@ def cmd_lint(args) -> dict:
             cb, ca = before.count(w), text.count(w)
             if cb != ca:
                 add("warn", None, f"确定性/状态词“{w}”出现次数变化：{cb} → {ca}")
+        for w in SOFT_QUALIFIERS:
+            cb, ca = before.count(w), text.count(w)
+            if cb != ca:
+                add("info", None, f"过渡/背景词“{w}”出现次数变化：{cb} → {ca}")
         sb = {m.group(1) for m in ATTR_RE.finditer(before)}
         sa = {m.group(1) for m in ATTR_RE.finditer(text)}
         for x in sorted(sa - sb):
@@ -2342,7 +2413,8 @@ def cmd_xqcheck(args) -> dict:
     def add(level, line, msg):
         issues.append({"level": level, "line": line, "msg": msg})
 
-    if not files:
+    valid_skip = not files and "xueqiu-scraper" in text and "未安装" in text and "跳过" in text
+    if not files and not valid_skip:
         add("error", None, f"{src_dir} 下没有 xq 开头的原始输出文件：先把 xueqiu-scraper 的输出原样存进运行目录")
     n_quotes = 0
     for ln_no, ln in enumerate(text.splitlines(), 1):
@@ -2364,7 +2436,9 @@ def cmd_xqcheck(args) -> dict:
                 ns = _xq_norm(seg)
                 if len(ns) >= 4 and ns not in corpus:
                     add("error", ln_no, f"摘录在原始输出里找不到（必须逐字复制）：「{seg[:30]}」")
-    if n_quotes == 0 and "没有合格帖子" not in text and "抓取失败" not in text:
+    if valid_skip and n_quotes == 0:
+        add("info", None, "已按规则跳过雪球模块（未安装 xueqiu-scraper）")
+    elif n_quotes == 0 and "没有合格帖子" not in text and "抓取失败" not in text:
         add("warn", None, "附录里没有任何「」摘录，也没有写明“没有合格帖子”或“抓取失败”")
     for w in ("点赞", "热度", "评论数", "转发数", "排名"):
         if w in text:
@@ -2531,6 +2605,10 @@ def render_compact(cmd: str, obj: Any, args: Any = None) -> str:
             su = "、".join(f"{x['name']}({x['pct']}%/{x['amount_text']})" for x in (am.get("surge") or [])[:6]) or "无"
             pl = "、".join(f"{x['name']}({x['pct']}%/{x['amount_text']})" for x in (am.get("plunge") or [])[:6]) or "无"
             lines.append(f"高成交人气大票异动 [{am.get('source', '')}]: 领涨={su} | 领跌={pl}")
+            ip = am.get("intraday_pulse") or []
+            if ip:
+                ip_s = "、".join(f"{x['name']}(高{x.get('high_pct')}%/收{x['pct']}%/振{x.get('amp_pct')}%/{x['amount_text']})" for x in ip[:6])
+                lines.append(f"盘中脉冲/触板 [{am.get('source', '')}]: {ip_s}")
         if "industry_flow" in obj:
             lines.append(_fmt_boards_line("行业资金流(仅扫描线索，不进正文)", obj.get("industry_flow"), 3, "flow"))
         lim = obj.get("limit") or {}
@@ -2622,6 +2700,9 @@ def render_compact(cmd: str, obj: Any, args: Any = None) -> str:
         lines = [f"高成交人气大票异动（前{obj.get('top_n')}成交额，阈值±{obj.get('min_abs_pct')}%） [{obj.get('source')}]"]
         lines.append("领涨: " + ("、".join(f"{x['name']}({x['pct']}%/{x['amount_text']})" for x in obj.get("surge") or []) or "无"))
         lines.append("领跌: " + ("、".join(f"{x['name']}({x['pct']}%/{x['amount_text']})" for x in obj.get("plunge") or []) or "无"))
+        ip = obj.get("intraday_pulse") or []
+        if ip:
+            lines.append("盘中脉冲/触板: " + "、".join(f"{x['name']}(高{x.get('high_pct')}%/收{x['pct']}%/振{x.get('amp_pct')}%/{x['amount_text']})" for x in ip))
         return "\n".join(lines) + footer
 
     return render(obj)
